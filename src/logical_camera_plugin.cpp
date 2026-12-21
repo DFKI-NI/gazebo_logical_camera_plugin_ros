@@ -31,12 +31,90 @@
 
 #include <gazebo_logical_camera_plugin_ros/logical_camera_plugin.h>
 
+#include <algorithm>
+#include <cmath>
+#include <set>
+#include <sstream>
+#include <vector>
+
 using namespace gazebo;
 using namespace ignition;
 using namespace std;
 using namespace ros;
 
 GZ_REGISTER_SENSOR_PLUGIN(LogicalCameraPlugin);
+
+namespace {
+
+// One reported object as an oriented box in the camera frame (the logical image gives the model pose relative to the
+// camera; the visual bounding box is in the model's own frame).
+struct Seen {
+  size_t index;   // into the logical image models
+  ignition::math::Pose3d pose;   // model in the camera frame
+  ignition::math::Vector3d lo, hi;   // local bounds
+  bool occluder;   // models named in occlusion_ignore never hide objects
+};
+
+ignition::math::Vector3d ToLocal(const Seen &box, const ignition::math::Vector3d &p_cam)
+{
+  return box.pose.Rot().RotateVectorReverse(p_cam - box.pose.Pos());
+}
+
+// Slab test in the box frame: does the segment from the camera (the origin) to `target` (camera frame) cross the box
+// before reaching the target?
+bool SegmentCrossesBox(const ignition::math::Vector3d &target, const Seen &box)
+{
+  const ignition::math::Vector3d o = ToLocal(box, ignition::math::Vector3d(0, 0, 0));
+  const ignition::math::Vector3d t = ToLocal(box, target);
+  const ignition::math::Vector3d d = t - o;
+  double t0 = 0.0, t1 = 1.0 - 1e-3;
+  for (int k = 0; k < 3; ++k) {
+    if (std::fabs(d[k]) < 1e-9) {
+      if (o[k] < box.lo[k] || o[k] > box.hi[k]) return false;
+    } else {
+      double a = (box.lo[k] - o[k]) / d[k], b = (box.hi[k] - o[k]) / d[k];
+      if (a > b) std::swap(a, b);
+      t0 = std::max(t0, a); t1 = std::min(t1, b);
+      if (t0 > t1) return false;
+    }
+  }
+  return true;
+}
+
+bool BoxContains(const Seen &box, const ignition::math::Vector3d &p_cam)
+{
+  const ignition::math::Vector3d p = ToLocal(box, p_cam);
+  for (int k = 0; k < 3; ++k)
+    if (p[k] < box.lo[k] || p[k] > box.hi[k]) return false;
+  return true;
+}
+
+// An object is hidden when fewer than min_visible of its sample points (centre and the corners pulled 20 % to the centre)
+// can be seen from the camera without the segment crossing another object's box (a detector does not find an object that is
+// mostly covered). A sample inside the other box (an object lying in
+// an open crate) is not blocked by that box.
+bool Hidden(const Seen &me, const std::vector<Seen> &all, double min_visible)
+{
+  const ignition::math::Vector3d c = (me.lo + me.hi) * 0.5;
+  std::vector<ignition::math::Vector3d> samples{c};
+  for (int i = 0; i < 8; ++i) {
+    ignition::math::Vector3d corner((i & 1) ? me.hi.X() : me.lo.X(), (i & 2) ? me.hi.Y() : me.lo.Y(), (i & 4) ? me.hi.Z() : me.lo.Z());
+    samples.push_back(c + (corner - c) * 0.8);
+  }
+  int visible = 0;
+  for (const auto &local : samples) {
+    const ignition::math::Vector3d s = me.pose.Rot().RotateVector(local) + me.pose.Pos();   // camera frame
+    bool blocked = false;
+    for (const auto &other : all) {
+      if (other.index == me.index || !other.occluder || BoxContains(other, s)) continue;
+      if (SegmentCrossesBox(s, other)) { blocked = true; break; }
+    }
+    if (!blocked) ++visible;
+  }
+  return static_cast<double>(visible) / static_cast<double>(samples.size()) < min_visible;
+}
+
+}  // namespace
 
 void LogicalCameraPlugin::Load(sensors::SensorPtr _sensor, sdf::ElementPtr _sdf){
     // Get the parent sensor.
@@ -50,6 +128,9 @@ void LogicalCameraPlugin::Load(sensors::SensorPtr _sensor, sdf::ElementPtr _sdf)
 
     // Connect to the sensor update event.
     this->updateConnection = this->parentSensor->ConnectUpdated(std::bind(&LogicalCameraPlugin::OnUpdate, this));
+    // The logical camera sensor updates in the non-rendering sensor thread; the bounding boxes are computed from the
+    // rendering scene, so that part runs after the prerender phase in the rendering thread.
+    this->postRenderConnection = event::Events::ConnectPostRender(std::bind(&LogicalCameraPlugin::OnPostRender, this));
 
     // Make sure the parent sensor is active.
     this->parentSensor->SetActive(true);
@@ -79,18 +160,31 @@ void LogicalCameraPlugin::Load(sensors::SensorPtr _sensor, sdf::ElementPtr _sdf)
     else
       topic_name = _sdf->GetElement("imageTopicName")->Get<std::string>();
 
+    this->cameraName = camera_name;
     nh = new ros::NodeHandle();
 
     image_pub = nh->advertise<object_pose_msgs::ObjectList>(camera_name + "/" + topic_name, 1, true);
 }
 
 void LogicalCameraPlugin::OnUpdate(){
+    std::lock_guard<std::mutex> lock(this->imageMutex);
+    this->latestImage = this->parentSensor->Image();
+    this->newImage = true;
+}
+
+void LogicalCameraPlugin::OnPostRender(){
 
     msgs::LogicalCameraImage logical_image;
+    {
+      std::lock_guard<std::mutex> lock(this->imageMutex);
+      if (!this->newImage)
+        return;
+      logical_image = this->latestImage;
+      this->newImage = false;
+    }
 
     object_pose_msgs::ObjectList msg;
 
-    logical_image = this->parentSensor->Image();
     gazebo::rendering::ScenePtr scene = gazebo::rendering::get_scene();
     if (!scene || !scene->Initialized())
       return;
@@ -99,7 +193,44 @@ void LogicalCameraPlugin::OnUpdate(){
     msg.header.frame_id = this->frameID;
 
     int number_of_models = logical_image.model_size();
+
+    // Occlusion (off by default; the parameter <camera>/occlusion switches it on at runtime): an object that
+    // other reported objects cover (unless <camera>/occlusion_min_visible, default 0.3, of its sample points stay visible) is
+    // not reported, as a real camera would not see it.
+    bool occlusion = false;
+    double min_visible = 0.3;   // fraction of an object's sample points that must be seen
+    std::string ignore;   // comma separated name parts of models that never hide anything (tables, the room): from the parameter, none by default
+    // parameters live next to the image topic (<camera>/occlusion ...), resolved in the node's namespace: one camera, one setting
+    nh->getParamCached(this->cameraName + "/occlusion", occlusion);
+    nh->getParamCached(this->cameraName + "/occlusion_min_visible", min_visible);
+    nh->getParamCached(this->cameraName + "/occlusion_ignore", ignore);
+    std::vector<Seen> seen;
+    std::set<size_t> hidden;
+    if (occlusion) {
+      for (int i = 0; i < number_of_models; i++) {
+        rendering::VisualPtr v = scene->GetVisual(logical_image.model(i).name());
+        if (!v) continue;
+        const auto &mp = logical_image.model(i).pose();
+        const auto bb = v->BoundingBox();
+        std::string nm = logical_image.model(i).name();
+        bool occluder = true;
+        std::stringstream parts(ignore);
+        for (std::string part; std::getline(parts, part, ',');)
+          if (!part.empty() && nm.find(part) != std::string::npos) occluder = false;
+        seen.push_back({static_cast<size_t>(i),
+                        ignition::math::Pose3d(mp.position().x(), mp.position().y(), mp.position().z(), mp.orientation().w(),
+                                               mp.orientation().x(), mp.orientation().y(), mp.orientation().z()),
+                        ignition::math::Vector3d(bb.Min().X(), bb.Min().Y(), bb.Min().Z()),
+                        ignition::math::Vector3d(bb.Max().X(), bb.Max().Y(), bb.Max().Z()), occluder});
+      }
+      for (const auto &me : seen)
+        if (me.occluder && Hidden(me, seen, min_visible)) hidden.insert(me.index);
+      if (!hidden.empty())
+        ROS_INFO_THROTTLE(5, "logical camera occlusion: %zu of %zu objects hidden", hidden.size(), seen.size());
+    }
+
     for(int i=0; i < number_of_models; i++){
+        if (hidden.count(static_cast<size_t>(i))) continue;
 
         object_pose_msgs::ObjectPose object_msg;
 
@@ -110,8 +241,15 @@ void LogicalCameraPlugin::OnUpdate(){
 
         std::cmatch m;
 
+        // A scene copy for another robot prefixes its model names with "<robot>__" (e.g. mobipick2__klt_1):
+        // the object is the same class and instance as in the original scene, so drop the prefix.
+        std::string model_name = logical_image.model(i).name();
+        const size_t copy_sep = model_name.rfind("__");
+        if (copy_sep != std::string::npos)
+          model_name = model_name.substr(copy_sep + 2);
+
         //Extract object class id and instance id, assumes class_id format (i.e. box_1)
-        if(std::regex_search(logical_image.model(i).name().c_str(), m, std::regex("(.+)_([0-9]+)")))
+        if(std::regex_search(model_name.c_str(), m, std::regex("(.+)_([0-9]+)")))
         {
           object_msg.class_id = m[1];
           object_msg.instance_id = std::stoi(m[2]);
